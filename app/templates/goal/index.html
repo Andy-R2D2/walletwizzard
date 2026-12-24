@@ -1,10 +1,27 @@
 {% extends "base.html" %}
 {% block title %}Goals — WalletWizzard{% endblock %}
+
+{# Small form to take money out of a goal. Used by active and achieved goals. #}
+{% macro take_out(goal) %}
+  {% if goal.saved_amount > 0 %}
+  <details style="font-size:12px;color:#8FA3B0;margin-top:.85rem;">
+    <summary style="cursor:pointer;">Take money out</summary>
+    <form method="POST" action="{{ url_for('goal.withdraw', id=goal.id) }}" style="display:flex;gap:8px;margin-top:.6rem;">
+      <!-- Lets the server detect double clicks -->
+      <input type="hidden" name="already_sent" value="{{ '%.2f'|format(summary.sent_to_goals) }}"/>
+      <input type="number" name="amount" class="alloc-input" style="flex:1;" step="0.01" min="0.01"
+             max="{{ '%.2f'|format(goal.saved_amount) }}" aria-label="Amount to take out" placeholder="0.00" required/>
+      <button type="submit" class="btn-sm">Take out</button>
+    </form>
+  </details>
+  {% endif %}
+{% endmacro %}
+
 {% block content %}
 <div class="page-wrap">
   <div class="page-header">
     <h1>Savings goals</h1>
-    {% if goals|selectattr('achieved', 'equalto', false)|list|length < max_goals %}
+    {% if plans|length < max_goals %}
       <a href="{{ url_for('goal.add') }}" class="btn-primary">+ Add goal</a>
     {% endif %}
   </div>
@@ -15,22 +32,60 @@
     {% endfor %}
   {% endwith %}
 
-  {% if goals %}
+  <!-- Money available this month, with the full calculation -->
+  <div class="alloc-summary-bar">
+    <div>
+      <div class="summary-label">Available for your goals</div>
+      <div class="summary-val {% if summary.free < 0 %}red{% else %}green{% endif %}">{{ summary.free|money }}</div>
+      <div style="font-size:12px;color:#8FA3B0;margin-top:4px;line-height:1.6;">
+        Brought forward {{ summary.brought_forward|money }}
+        + income {{ summary.total_income|money }}
+        − expenses {{ summary.total_expense|money }}
+        − subscriptions {{ summary.sub_due|money }}
+        − already sent to goals {{ summary.sent_to_goals|money }}
+        − bills before {{ summary.until.strftime('%b %d') }} {{ summary.bills_total|money }}
+      </div>
+      {% if summary.sub_logged %}
+        <div style="font-size:12px;color:#8FA3B0;margin-top:4px;">
+          Counted once, because you also logged it as an expense: {{ summary.sub_logged|join(', ') }}.
+        </div>
+      {% endif %}
+    </div>
+  </div>
+
+  {% if summary.available < 0 and summary.sent_to_goals > 0 %}
+    <div class="flash flash-error">
+      You sent more to your goals than you have left this month. Undo a transfer below to fix it.
+    </div>
+  {% endif %}
+
+  {% if plans %}
+    <p style="color:#8FA3B0;font-size:13px;margin:1rem 0;line-height:1.65;">
+      The boxes show how we suggest sharing this money. The goal with the earliest date comes first.
+      Change the amounts if you like: nothing is saved until you click "Add to my goals".
+    </p>
+
+    <!-- Active goals. The amount boxes belong to the "fundForm" form below. -->
     <div class="goals-grid">
-      {% for g in goals %}
-      <div class="goal-card-full {% if g.achieved %}achieved{% endif %}">
+      {% for plan in plans %}
+      {% set g = plan.goal %}
+      <div class="goal-card-full">
         <div class="goal-card-top">
           <div class="goal-card-name">{{ g.name }}</div>
-          {% if g.achieved %}
-            <span class="badge-ok">Achieved ✦</span>
+          {% if plan.status == 'on_track' %}
+            <span class="badge-ok">On schedule</span>
+          {% elif plan.status == 'behind' %}
+            <span class="badge-over">Needs {{ plan.short|money }} more this month</span>
+          {% elif plan.status == 'overdue' %}
+            <span class="badge-over">Date passed</span>
           {% else %}
-            <span class="goal-pct-badge">{{ g.progress_pct }}%</span>
+            <span class="goal-pct-badge">Add your income or balance</span>
           {% endif %}
         </div>
 
         <div class="goal-amounts">
-          <span class="green">${{ "%.2f"|format(g.saved_amount) }}</span>
-          <span class="muted"> / ${{ "%.2f"|format(g.target_amount) }}</span>
+          <span class="green">{{ g.saved_amount|money }}</span>
+          <span class="muted"> / {{ g.target_amount|money }}</span>
         </div>
 
         <div class="goal-bar-wrap">
@@ -38,29 +93,148 @@
         </div>
 
         <div class="goal-meta-row">
-          <span>Monthly target: <strong>${{ "%.2f"|format(g.monthly_target) }}</strong></span>
-          {% if not g.achieved %}
-            <span>Est. completion:
-              <strong>
-                {% if g.estimated_months %}{{ g.estimated_months }} months{% else %}—{% endif %}
-              </strong>
-            </span>
-          {% endif %}
+          <span>Target date: <strong>{{ g.deadline.strftime('%b %d, %Y') if g.deadline else 'not set' }}</strong></span>
+          <span>{{ g.progress_pct }}%</span>
+        </div>
+        <div class="goal-meta-row" style="margin-top:4px;">
+          <span>Needed this month: <strong>{{ plan.needed|money }}</strong></span>
+          <span>Sent: <strong>{{ plan.sent|money }}</strong></span>
+        </div>
+
+        <!-- Explanation with the real numbers of this goal -->
+        <details style="font-size:12px;color:#8FA3B0;margin-top:.6rem;line-height:1.6;">
+          <summary style="cursor:pointer;">How is this calculated?</summary>
+          {{ plan.missing|money }} to save ÷ {{ plan.months_left }} month(s) until your target date,
+          including this one = {{ plan.needed|money }} this month.
+        </details>
+
+        <div class="field" style="margin:1rem 0 0;">
+          <label for="amount_{{ g.id }}">Add this month ($)</label>
+          <input type="number" id="amount_{{ g.id }}" name="amount_{{ g.id }}" form="fundForm" class="fund-input"
+                 min="0" max="{{ '%.2f'|format(g.remaining) }}" step="0.01"
+                 value="{{ '%.2f'|format(plan.suggested) }}"/>
         </div>
 
         <div style="display:flex;gap:8px;margin-top:1rem;">
           <a href="{{ url_for('goal.edit', id=g.id) }}" class="btn-sm">Edit</a>
           <form method="POST" action="{{ url_for('goal.delete', id=g.id) }}" style="display:inline;">
-            <button type="submit" class="btn-sm danger" onclick="return confirm('Delete this goal?')">Delete</button>
+            <button type="submit" class="btn-sm danger" onclick="return confirm('Delete this goal? The money in it becomes available again.')">Delete</button>
           </form>
         </div>
+        {{ take_out(g) }}
       </div>
       {% endfor %}
     </div>
-  {% else %}
-    <div class="empty-state">No goals yet. <a href="{{ url_for('goal.add') }}">Add your first goal</a>.</div>
+
+    <!-- Send the money to all the goals at once -->
+    <form method="POST" action="{{ url_for('goal.fund') }}" id="fundForm" class="alloc-total-bar" style="margin-top:1rem;">
+      <!-- Lets the server detect double clicks and pages that are out of date -->
+      <input type="hidden" name="already_sent" value="{{ '%.2f'|format(summary.sent_to_goals) }}"/>
+      <div style="display:flex;justify-content:space-between;font-size:13px;color:#C5D3DB;margin-bottom:.75rem;">
+        <span>Total: <strong id="fundTotal"></strong></span>
+        <span>Left after: <strong id="fundLeft"></strong></span>
+      </div>
+      <button type="submit" class="btn-auth" id="fundButton">Add to my goals</button>
+      <p style="font-size:12px;color:#8FA3B0;margin-top:.6rem;">
+        WalletWizzard only keeps track. Move the real money to your savings account yourself.
+      </p>
+    </form>
+  {% elif not achieved %}
+    <!-- First goal suggested to new users -->
+    <div class="insight-card-ok" style="margin-top:1rem;">
+      <div class="alert-title">A good first goal: an emergency fund</div>
+      <div class="alert-body">
+        It covers surprises such as a car repair or a lost shift. We suggest {{ emergency_fund|money }}.
+        <a href="{{ url_for('goal.add', name='Emergency fund', target_amount=emergency_fund) }}">Create this goal</a>
+        or <a href="{{ url_for('goal.add') }}">choose your own</a>.
+      </div>
+    </div>
+  {% endif %}
+
+  <!-- Transfers of this month, which can still be cancelled -->
+  {% if transfers %}
+    <h2 style="font-size:16px;color:#fff;margin:2rem 0 .75rem;">Moved this month</h2>
+    <table class="data-table">
+      <thead><tr><th>Date</th><th>Goal</th><th>Amount</th><th></th></tr></thead>
+      <tbody>
+        {% for t in transfers %}
+        <tr>
+          <td>{{ t.date }}</td>
+          <td>{{ t.goal.name if t.goal else 'Deleted goal' }}</td>
+          <!-- Negative = money taken out of the goal -->
+          <td class="{% if t.amount < 0 %}red{% else %}green{% endif %}">{{ t.amount|money }}</td>
+          <td>
+            {% if t.goal %}
+            <form method="POST" action="{{ url_for('goal.undo', id=t.id) }}">
+              <button type="submit" class="btn-sm">Undo</button>
+            </form>
+            {% endif %}
+          </td>
+        </tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  {% endif %}
+
+  <!-- Goals already reached -->
+  {% if achieved %}
+    <h2 style="font-size:16px;color:#fff;margin:2rem 0 .75rem;">Achieved</h2>
+    <div class="goals-grid">
+      {% for g in achieved %}
+      <div class="goal-card-full achieved">
+        <div class="goal-card-top">
+          <div class="goal-card-name">{{ g.name }}</div>
+          <span class="badge-ok">Achieved</span>
+        </div>
+        <div class="goal-amounts"><span class="green">{{ g.saved_amount|money }}</span></div>
+        <div style="display:flex;gap:8px;margin-top:1rem;">
+          <a href="{{ url_for('goal.edit', id=g.id) }}" class="btn-sm">Edit</a>
+          <form method="POST" action="{{ url_for('goal.delete', id=g.id) }}" style="display:inline;">
+            <button type="submit" class="btn-sm danger" onclick="return confirm('Delete this goal? The money in it becomes available again.')">Delete</button>
+          </form>
+        </div>
+        {{ take_out(g) }}
+      </div>
+      {% endfor %}
+    </div>
   {% endif %}
 
   <div style="margin-top:1.5rem;"><a href="{{ url_for('main.dashboard') }}" class="muted-link">← Back to dashboard</a></div>
 </div>
+{% endblock %}
+
+{% block scripts %}
+{% if plans %}
+<script>
+// Show the total and what is left while the user types.
+// The server checks everything again, so this is only for display.
+const available = {{ summary.free|tojson }};
+const inputs    = document.querySelectorAll('.fund-input');
+const button    = document.getElementById('fundButton');
+
+// Format a number as money: -5 becomes -$5.00
+function asMoney(value) {
+  return (value < 0 ? '-$' : '$') + Math.abs(value).toFixed(2);
+}
+
+function updateTotal() {
+  // Count in cents to avoid results like 0.30000000000000004
+  let cents = 0;
+  inputs.forEach(input => { cents += Math.round((parseFloat(input.value) || 0) * 100); });
+  const left = Math.round(available * 100) - cents;
+
+  document.getElementById('fundTotal').textContent = asMoney(cents / 100);
+  const leftText = document.getElementById('fundLeft');
+  leftText.textContent = asMoney(left / 100);
+  leftText.style.color = left < 0 ? '#FCA5A5' : '#63D9B4';
+
+  // Nothing to send, or more than available: the button cannot be used
+  button.disabled      = cents <= 0 || left < 0;
+  button.style.opacity = button.disabled ? .5 : 1;
+}
+
+inputs.forEach(input => input.addEventListener('input', updateTotal));
+updateTotal();
+</script>
+{% endif %}
 {% endblock %}

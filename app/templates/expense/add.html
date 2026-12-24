@@ -31,6 +31,10 @@
       <label>Date</label>
       <input type="date" name="date" value="{{ today }}"/>
     </div>
+    <!-- A refund lowers the total of its category -->
+    <label style="display:flex;align-items:center;gap:8px;font-size:13px;color:#C5D3DB;margin-bottom:1rem;">
+      <input type="checkbox" name="refund" value="1" style="width:auto;"/> This is a refund (money I got back)
+    </label>
     <div class="field">
       <label>Description (optional)</label>
       <input type="text" name="description" placeholder="Groceries, dinner…"/>

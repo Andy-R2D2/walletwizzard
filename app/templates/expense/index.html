@@ -12,8 +12,8 @@
 
   <div class="summary-bar">
     <div class="summary-item">
-      <div class="summary-label">Total spent</div>
-      <div class="summary-val red">${{ "%.2f"|format(total_actual) }}</div>
+      <div class="summary-label">Spent this month</div>
+      <div class="summary-val red">{{ spent_this_month|money }}</div>
     </div>
     {% for name, icon in categories %}
       {% if budget_map.get(name) %}
@@ -34,13 +34,63 @@
     {% endfor %}
   {% endwith %}
 
-  {% if expenses %}
+  <!-- Search. "GET" keeps the filters in the address, so a search can be bookmarked -->
+  <form method="GET" class="form-card" style="padding:1rem;margin-bottom:1rem;">
+    <div style="display:flex;gap:10px;flex-wrap:wrap;align-items:flex-end;">
+      <div class="field" style="flex:2 1 180px;margin:0;">
+        <label for="q">Search a description</label>
+        <input type="search" id="q" name="q" value="{{ filters.q }}" placeholder="Tim Hortons"/>
+      </div>
+      <div class="field" style="flex:1 1 150px;margin:0;">
+        <label for="category">Category</label>
+        <select id="category" name="category">
+          <option value="">All</option>
+          {% for name, icon in categories %}
+            <option value="{{ name }}" {% if name == filters.category %}selected{% endif %}>{{ icon }} {{ name }}</option>
+          {% endfor %}
+        </select>
+      </div>
+      <button type="submit" class="btn-primary" style="padding:10px 18px;">Search</button>
+    </div>
+    <!-- Less used filters, opened by themselves when one of them is active -->
+    <details style="margin-top:.75rem;font-size:13px;color:#8FA3B0;"
+             {% if active.keys()|select('in', ['from', 'to', 'min', 'max'])|list %}open{% endif %}>
+      <summary style="cursor:pointer;">Dates and amounts</summary>
+      <div style="display:flex;gap:10px;flex-wrap:wrap;margin-top:.75rem;">
+        <div class="field" style="flex:1 1 130px;margin:0;">
+          <label for="from">From</label>
+          <input type="date" id="from" name="from" value="{{ filters.from or '' }}"/>
+        </div>
+        <div class="field" style="flex:1 1 130px;margin:0;">
+          <label for="to">To</label>
+          <input type="date" id="to" name="to" value="{{ filters.to or '' }}"/>
+        </div>
+        <div class="field" style="flex:1 1 100px;margin:0;">
+          <label for="min">At least ($)</label>
+          <input type="number" id="min" name="min" step="0.01" min="0" value="{{ filters.min if filters.min is not none else '' }}"/>
+        </div>
+        <div class="field" style="flex:1 1 100px;margin:0;">
+          <label for="max">At most ($)</label>
+          <input type="number" id="max" name="max" step="0.01" min="0" value="{{ filters.max if filters.max is not none else '' }}"/>
+        </div>
+      </div>
+    </details>
+  </form>
+
+  {% if active %}
+    <p style="font-size:13px;color:#C5D3DB;margin-bottom:1rem;">
+      {{ page.total }} expense(s) found, {{ found_total|money }} in total.
+      <a href="{{ url_for('expense.index') }}">Clear the search</a>
+    </p>
+  {% endif %}
+
+  {% if page.items %}
   <table class="data-table">
     <thead>
       <tr><th>Date</th><th>Category</th><th>Description</th><th>Amount</th><th>Status</th><th>Actions</th></tr>
     </thead>
     <tbody>
-      {% for e in expenses %}
+      {% for e in page.items %}
       {% set planned = budget_map.get(e.category, 0) %}
       {% set spent   = spent_map.get(e.category, 0) %}
       <tr>
@@ -52,9 +102,12 @@
           {{ e.category }}
         </td>
         <td>{{ e.description or '—' }}</td>
-        <td class="red">${{ "%.2f"|format(e.amount_actual) }}</td>
+        <td class="{% if e.amount_actual < 0 %}green{% else %}red{% endif %}">{{ e.amount_actual|money }}{% if e.amount_actual < 0 %} refund{% endif %}</td>
         <td>
-          {% if planned > 0 %}
+          {% if not month_start <= e.date < month_end %}
+            <!-- Budgets are monthly: this month's budget says nothing about older expenses -->
+            <span style="color:#8FA3B0;font-size:12px;">—</span>
+          {% elif planned > 0 %}
             {% if spent > planned %}
               <span class="badge-over">Over budget</span>
             {% else %}
@@ -67,14 +120,26 @@
         <td>
           <a href="{{ url_for('expense.edit', id=e.id) }}" class="btn-sm">Edit</a>
           <form method="POST" action="{{ url_for('expense.delete', id=e.id) }}" style="display:inline;">
-            <button type="submit" class="btn-sm danger"
-                    onclick="return confirm('Delete this expense?')">Delete</button>
+            <!-- No question asked: the next page offers "Undo" -->
+            <button type="submit" class="btn-sm danger">Delete</button>
           </form>
         </td>
       </tr>
       {% endfor %}
     </tbody>
   </table>
+
+  <!-- Pages of 50 expenses, keeping the current search -->
+  {% if page.pages > 1 %}
+  <div style="display:flex;justify-content:space-between;align-items:center;margin-top:1rem;font-size:13px;color:#8FA3B0;">
+    <span>{% if page.has_prev %}<a href="{{ url_for('expense.index', page=page.prev_num, **active) }}">← Newer</a>{% endif %}</span>
+    <span>Page {{ page.page }} of {{ page.pages }}</span>
+    <span>{% if page.has_next %}<a href="{{ url_for('expense.index', page=page.next_num, **active) }}">Older →</a>{% endif %}</span>
+  </div>
+  {% endif %}
+
+  {% elif active %}
+    <div class="empty-state">No expense matches this search.</div>
   {% else %}
     <div class="empty-state">No expenses yet. <a href="{{ url_for('expense.add') }}">Add your first one</a>.</div>
   {% endif %}

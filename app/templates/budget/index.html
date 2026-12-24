@@ -1,14 +1,18 @@
 {% extends "base.html" %}
-{% block title %}Monthly Budget — WalletWizzard{% endblock %}
+{% block title %}Monthly budget — WalletWizzard{% endblock %}
 {% block content %}
 <div class="page-wrap">
   <div class="page-header">
     <h1>Monthly budget — {{ now.strftime('%B %Y') }}</h1>
   </div>
 
-  <p style="color:#8FA3B0;font-size:13px;margin-bottom:1.5rem;">
-    Set your planned spending per category once per month. Budgets are locked until next month.
-    {% if monthly_income > 0 %}Monthly income: <strong style="color:#63D9B4;">${{ "%.2f"|format(monthly_income) }}</strong>{% endif %}
+  <p style="color:#8FA3B0;font-size:13px;margin-bottom:1.5rem;line-height:1.65;">
+    Choose how much you want to spend in each category. You can change it any time,
+    and your budgets are copied to the next month by themselves.
+    {% if total_planned > 0 %}
+      Total planned: <strong style="color:#fff;">{{ total_planned|money }}</strong>{% if monthly_income > 0 %}
+      of <strong style="color:#63D9B4;">{{ monthly_income|money }}</strong> income{% endif %}.
+    {% endif %}
   </p>
 
   {% with messages = get_flashed_messages(with_categories=true) %}
@@ -19,16 +23,25 @@
 
   <div class="budget-grid">
     {% for name, icon in all_categories %}
-      {% set b = budget_map.get(name) %}
+      {% set b     = budget_map.get(name) %}
+      {% set spent = spent_map.get(name, 0) %}
       <div class="budget-cat-card {% if b %}set{% endif %}">
         <div class="bcc-icon">{{ icon }}</div>
         <div class="bcc-name">{{ name }}</div>
         {% if b %}
-          <div class="bcc-amount green">${{ "%.2f"|format(b.planned) }}</div>
-          <div class="bcc-status">✓ Locked for {{ now.strftime('%B') }}</div>
+          <div class="bcc-amount green">{{ b.planned|money }}</div>
+          <!-- What was spent, and what is left -->
+          <div style="font-size:12px;margin-top:4px;color:{% if spent > b.planned %}#FCA5A5{% else %}#8FA3B0{% endif %};">
+            {{ spent|money }} spent,
+            {% if spent > b.planned %}{{ (spent - b.planned)|money }} over{% else %}{{ (b.planned - spent)|money }} left{% endif %}
+          </div>
+          <a href="{{ url_for('budget.set_budget', category=name) }}" class="btn-sm" style="margin-top:.6rem;display:inline-block;">Change</a>
         {% else %}
           <div class="bcc-amount" style="color:#8FA3B0;">Not set</div>
-          <a href="{{ url_for('budget.set_budget', category=name) }}" class="btn-sm" style="margin-top:.5rem;display:inline-block;">Set budget</a>
+          {% if spent > 0 %}
+            <div style="font-size:12px;margin-top:4px;color:#8FA3B0;">{{ spent|money }} spent</div>
+          {% endif %}
+          <a href="{{ url_for('budget.set_budget', category=name) }}" class="btn-sm" style="margin-top:.6rem;display:inline-block;">Set budget</a>
         {% endif %}
       </div>
     {% endfor %}

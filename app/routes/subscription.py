@@ -1,66 +1,54 @@
 from flask import Blueprint, render_template, redirect, url_for, flash, request
 from flask_login import login_required, current_user
+
 from app import db
 from app.models.subscription import Subscription
+from app.services.forms import FormError, read_amount, read_choice, read_text
+from app.services.money import monthly_cost
 
 subscription_bp = Blueprint('subscription', __name__)
+
+
+def read_subscription_form():
+    """Read and check the subscription form. Used by both "add" and "edit"."""
+    return {
+        'name':    read_text(request.form, 'name', 'Name', 100),
+        'amount':  read_amount(request.form, 'amount'),
+        'billing': read_choice(request.form, 'billing', 'billing cycle', ('monthly', 'yearly')),
+    }
 
 
 @subscription_bp.route('/subscriptions')
 @login_required
 def index():
-    subs = Subscription.query.filter_by(user_id=current_user.id).order_by(Subscription.created_at.desc()).all()
-    total_monthly = sum(s.amount for s in subs if s.active and s.billing == 'monthly')
-    total_yearly  = sum(s.amount / 12 for s in subs if s.active and s.billing == 'yearly')
-    total         = round(total_monthly + total_yearly, 2)
-    count_active  = sum(1 for s in subs if s.active)
+    subs   = Subscription.query.filter_by(user_id=current_user.id).order_by(Subscription.created_at.desc()).all()
+    active = [s for s in subs if s.active]
     return render_template('subscription/index.html',
                            subs=subs,
-                           total=total,
-                           count_active=count_active)
+                           total=round(sum(monthly_cost(s) for s in active), 2),
+                           count_active=len(active))
 
 
 @subscription_bp.route('/subscriptions/add', methods=['GET', 'POST'])
 @login_required
 def add():
-    # Max 5 active subscriptions rule from the doc — warning only, not hard block
-    active_count = Subscription.query.filter_by(user_id=current_user.id, active=True).count()
-
     if request.method == 'POST':
-        name    = request.form.get('name', '').strip()
-        amount  = request.form.get('amount', '').strip()
-        billing = request.form.get('billing', 'monthly')
-
-        if not name or not amount:
-            flash('Name and amount are required.', 'error')
-            return render_template('subscription/add.html', active_count=active_count)
-
         try:
-            amount = float(amount)
-            if amount <= 0:
-                raise ValueError
-        except ValueError:
-            flash('Amount must be a positive number.', 'error')
-            return render_template('subscription/add.html', active_count=active_count)
+            sub = Subscription(user_id=current_user.id, active=True, **read_subscription_form())
+            db.session.add(sub)
+            db.session.commit()
 
-        sub = Subscription(
-            user_id=current_user.id,
-            name=name,
-            amount=amount,
-            billing=billing,
-            active=True
-        )
-        db.session.add(sub)
-        db.session.commit()
+            # More than 5 is allowed, but the user gets a warning
+            count = Subscription.query.filter_by(user_id=current_user.id, active=True).count()
+            if count > 5:
+                flash(f'{sub.name} added. You now have {count} active subscriptions: consider reviewing them.', 'error')
+            else:
+                flash(f'{sub.name} added!', 'success')
+            return redirect(url_for('subscription.index'))
+        except FormError as error:
+            flash(str(error), 'error')
 
-        if active_count >= 5:
-            flash(f'{name} added — you now have more than 5 active subscriptions. Consider reviewing them to save money.', 'error')
-        else:
-            flash(f'{name} added!', 'success')
-
-        return redirect(url_for('subscription.index'))
-
-    return render_template('subscription/add.html', active_count=active_count)
+    return render_template('subscription/add.html')
 
 
 @subscription_bp.route('/subscriptions/toggle/<int:id>', methods=['POST'])
@@ -80,20 +68,15 @@ def edit(id):
     sub = Subscription.query.filter_by(id=id, user_id=current_user.id).first_or_404()
 
     if request.method == 'POST':
-        sub.name    = request.form.get('name', '').strip()
-        sub.billing = request.form.get('billing', 'monthly')
-
         try:
-            sub.amount = float(request.form.get('amount', 0))
-            if sub.amount <= 0:
-                raise ValueError
-        except ValueError:
-            flash('Amount must be a positive number.', 'error')
-            return render_template('subscription/edit.html', sub=sub)
-
-        db.session.commit()
-        flash('Subscription updated.', 'success')
-        return redirect(url_for('subscription.index'))
+            # The whole form is checked before anything is changed
+            for field, value in read_subscription_form().items():
+                setattr(sub, field, value)
+            db.session.commit()
+            flash('Subscription updated.', 'success')
+            return redirect(url_for('subscription.index'))
+        except FormError as error:
+            flash(str(error), 'error')
 
     return render_template('subscription/edit.html', sub=sub)
 
@@ -101,8 +84,9 @@ def edit(id):
 @subscription_bp.route('/subscriptions/delete/<int:id>', methods=['POST'])
 @login_required
 def delete(id):
-    sub = Subscription.query.filter_by(id=id, user_id=current_user.id).first_or_404()
+    sub  = Subscription.query.filter_by(id=id, user_id=current_user.id).first_or_404()
+    name = sub.name    # keep the name for the message
     db.session.delete(sub)
     db.session.commit()
-    flash(f'{sub.name} removed.', 'success')
+    flash(f'{name} removed.', 'success')
     return redirect(url_for('subscription.index'))

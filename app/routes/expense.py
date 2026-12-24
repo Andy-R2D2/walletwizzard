@@ -1,160 +1,191 @@
-from flask import Blueprint, render_template, redirect, url_for, flash, request
+from datetime import date
+
+from flask import Blueprint, flash, jsonify, redirect, render_template, request, url_for
 from flask_login import login_required, current_user
+
 from app import db
-from app.models.expense import Expense, EXPENSE_CATEGORIES
-from app.models.budget  import Budget
-from sqlalchemy import extract
-from datetime import date, datetime
+from app.models.expense import CATEGORY_NAMES, EXPENSE_CATEGORIES, Expense
+from app.services.entries import is_double_click, remember_deleted, suggest_category
+from app.services.forms import FormError, money, read_amount, read_choice, read_date, read_text, today
+from app.services.money import get_monthly_summary, month_range
 
 expense_bp = Blueprint('expense', __name__)
 
-
-def get_budget_map(user_id):
-    now = datetime.now()
-    budgets = Budget.query.filter_by(
-        user_id=user_id,
-        month=now.month,
-        year=now.year
-    ).all()
-    return {b.category: b.planned for b in budgets}
+PER_PAGE = 50    # expenses shown at once
 
 
-def get_spent_map(user_id):
-    now = datetime.now()
-    expenses = Expense.query.filter(
-        Expense.user_id == user_id,
-        extract('month', Expense.date) == now.month,
-        extract('year',  Expense.date) == now.year
-    ).all()
-    spent = {}
-    for e in expenses:
-        spent[e.category] = round(spent.get(e.category, 0) + e.amount_actual, 2)
-    return spent
+def read_expense_form():
+    """Read and check the expense form. Used by both "add" and "edit"."""
+    # A refund is saved as a negative expense, so it lowers the total of its category
+    amount = read_amount(request.form, 'amount_actual')
+    if request.form.get('refund'):
+        amount = -amount
+    return {
+        'category':      read_choice(request.form, 'category', 'category', CATEGORY_NAMES),
+        'amount_actual': amount,
+        'date':          read_date(request.form),
+        'description':   read_text(request.form, 'description', 'Description', 255, required=False),
+    }
+
+
+def flash_budget_message(expense):
+    """After saving, tell the user what is left in the budget of this category."""
+    start, end = month_range(today())
+    if not start <= expense.date < end:
+        # Budgets are monthly, so other months do not change this one
+        flash('Expense added.', 'success')
+        return
+
+    summary = get_monthly_summary(current_user.id)
+    planned = summary['budget_by_category'].get(expense.category, 0)
+    left    = round(planned - summary['by_category'].get(expense.category, 0), 2)
+
+    if planned == 0:
+        flash(f'Expense added. Tip: set a budget for {expense.category} to track overspending.', 'success')
+    elif left < 0:
+        flash(f'Expense added, but you are {money(-left)} over your {expense.category} budget this month.', 'error')
+    else:
+        flash(f'Expense added. {money(left)} left in your {expense.category} budget.', 'success')
+
+
+def read_filters():
+    """
+    Read the search box from the address: /expenses?q=tim&category=Food&from=2026-12-01
+    A value that makes no sense is ignored, so an old link never gives an error.
+    """
+    def as_date(name):
+        try:
+            return date.fromisoformat(request.args.get(name, ''))
+        except ValueError:
+            return None
+
+    def as_amount(name):
+        try:
+            return read_amount(request.args, name, allow_zero=True) if request.args.get(name) else None
+        except FormError:
+            return None
+
+    category = request.args.get('category', '')
+    return {
+        'q':        request.args.get('q', '').strip()[:100],
+        'category': category if category in CATEGORY_NAMES else '',
+        'from':     as_date('from'),
+        'to':       as_date('to'),
+        'min':      as_amount('min'),
+        'max':      as_amount('max'),
+    }
+
+
+def search_expenses(filters):
+    """Expenses of the user that match every filter."""
+    query = Expense.query.filter_by(user_id=current_user.id)
+    if filters['q']:
+        # autoescape: a "%" typed by the user is searched as a normal character
+        query = query.filter(Expense.description.icontains(filters['q'], autoescape=True))
+    if filters['category']:
+        query = query.filter_by(category=filters['category'])
+    if filters['from']:
+        query = query.filter(Expense.date >= filters['from'])
+    if filters['to']:
+        query = query.filter(Expense.date <= filters['to'])
+    # abs(): a $30 refund is stored as -30, but the user searches for 30
+    if filters['min'] is not None:
+        query = query.filter(db.func.abs(Expense.amount_actual) >= filters['min'])
+    if filters['max'] is not None:
+        query = query.filter(db.func.abs(Expense.amount_actual) <= filters['max'])
+    return query
 
 
 @expense_bp.route('/expenses')
 @login_required
 def index():
-    expenses      = Expense.query.filter_by(user_id=current_user.id).order_by(Expense.date.desc()).all()
-    total_actual  = sum(e.amount_actual for e in expenses)
-    budget_map    = get_budget_map(current_user.id)
-    spent_map     = get_spent_map(current_user.id)
+    summary = get_monthly_summary(current_user.id)
+    filters = read_filters()
+    query   = search_expenses(filters)
+    page    = query.order_by(Expense.date.desc(), Expense.id.desc()).paginate(per_page=PER_PAGE, error_out=False)
+
     return render_template('expense/index.html',
-                           expenses=expenses,
-                           total_actual=total_actual,
-                           budget_map=budget_map,
-                           spent_map=spent_map,
+                           page=page,
+                           filters=filters,
+                           # Filters really used, to keep them when changing page
+                           active={name: str(value) for name, value in filters.items() if value not in ('', None)},
+                           found_total=query.with_entities(db.func.sum(Expense.amount_actual)).scalar() or 0,
+                           spent_this_month=summary['total_expense'],
+                           budget_map=summary['budget_by_category'],
+                           spent_map=summary['by_category'],
+                           month_start=month_range(today())[0],
+                           month_end=month_range(today())[1],
                            categories=EXPENSE_CATEGORIES)
+
+
+@expense_bp.route('/expenses/suggest')
+@login_required
+def suggest():
+    """Category guessed from the shop name, asked by the quick add window."""
+    return jsonify(category=suggest_category(current_user.id, request.args.get('text', '')[:255]))
+
+
+def after_adding():
+    """Where to go after adding: quick add returns to the page the user was on."""
+    back = request.form.get('back', '')
+    # Only addresses inside this site: "//evil.com" and "/\\evil.com" lead to other sites
+    if back.startswith('/') and not back.startswith('//') and '\\' not in back:
+        return redirect(back)
+    return redirect(url_for('expense.index'))
 
 
 @expense_bp.route('/expenses/add', methods=['GET', 'POST'])
 @login_required
 def add():
-    budget_map = get_budget_map(current_user.id)
-    spent_map  = get_spent_map(current_user.id)
-
     if request.method == 'POST':
-        category    = request.form.get('category', '').strip()
-        description = request.form.get('description', '').strip()
-        amount      = request.form.get('amount_actual', '').strip()
-        date_str    = request.form.get('date', '').strip()
-
-        if not category or not amount:
-            flash('Category and amount are required.', 'error')
-            return render_template('expense/add.html',
-                                   categories=EXPENSE_CATEGORIES,
-                                   budget_map=budget_map,
-                                   spent_map=spent_map,
-                                   today=date.today().isoformat())
-
         try:
-            amount = float(amount)
-            if amount <= 0:
-                raise ValueError
-        except ValueError:
-            flash('Amount must be a positive number.', 'error')
-            return render_template('expense/add.html',
-                                   categories=EXPENSE_CATEGORIES,
-                                   budget_map=budget_map,
-                                   spent_map=spent_map,
-                                   today=date.today().isoformat())
+            expense = Expense(user_id=current_user.id, **read_expense_form())
+            if is_double_click(expense):
+                db.session.rollback()    # release the lock, nothing to save
+                flash('This expense was already saved.', 'success')
+                return after_adding()
+            db.session.add(expense)
+            db.session.commit()
+            flash_budget_message(expense)
+            return after_adding()
+        except FormError as error:
+            flash(str(error), 'error')
+            if request.form.get('back'):
+                return after_adding()    # quick add: show the message on the same page
 
-        entry_date = date.fromisoformat(date_str) if date_str else date.today()
-
-        expense = Expense(
-            user_id=current_user.id,
-            category=category,
-            description=description or None,
-            amount_actual=amount,
-            date=entry_date
-        )
-        db.session.add(expense)
-        db.session.commit()
-
-        # Check overspend against budget
-        planned  = budget_map.get(category, 0)
-        new_spent = spent_map.get(category, 0) + amount
-        if planned > 0 and new_spent > planned:
-            over = round(new_spent - planned, 2)
-            flash(f'Expense added — but you are ${over} over your {category} budget this month!', 'error')
-        elif planned == 0:
-            flash(f'Expense added. Tip: set a budget for {category} to track overspending.', 'success')
-        else:
-            remaining = round(planned - new_spent, 2)
-            flash(f'Expense added. ${remaining} remaining in your {category} budget.', 'success')
-
-        return redirect(url_for('expense.index'))
-
+    summary = get_monthly_summary(current_user.id)
     return render_template('expense/add.html',
                            categories=EXPENSE_CATEGORIES,
-                           budget_map=budget_map,
-                           spent_map=spent_map,
-                           today=date.today().isoformat())
+                           budget_map=summary['budget_by_category'],
+                           spent_map=summary['by_category'],
+                           today=today().isoformat())
 
 
 @expense_bp.route('/expenses/edit/<int:id>', methods=['GET', 'POST'])
 @login_required
 def edit(id):
-    expense    = Expense.query.filter_by(id=id, user_id=current_user.id).first_or_404()
-    budget_map = get_budget_map(current_user.id)
-    spent_map  = get_spent_map(current_user.id)
+    expense = Expense.query.filter_by(id=id, user_id=current_user.id).first_or_404()
 
     if request.method == 'POST':
-        expense.category    = request.form.get('category', '').strip()
-        expense.description = request.form.get('description', '').strip() or None
-        date_str            = request.form.get('date', '').strip()
-
         try:
-            expense.amount_actual = float(request.form.get('amount_actual', 0))
-            if expense.amount_actual <= 0:
-                raise ValueError
-        except ValueError:
-            flash('Amount must be a positive number.', 'error')
-            return render_template('expense/edit.html',
-                                   expense=expense,
-                                   categories=EXPENSE_CATEGORIES,
-                                   budget_map=budget_map,
-                                   spent_map=spent_map)
+            # The whole form is checked before anything is changed
+            for field, value in read_expense_form().items():
+                setattr(expense, field, value)
+            expense.reminder = None    # checked by the user, so the reminder can go
+            db.session.commit()
+            flash('Expense updated.', 'success')
+            return redirect(url_for('expense.index'))
+        except FormError as error:
+            flash(str(error), 'error')
 
-        if date_str:
-            expense.date = date.fromisoformat(date_str)
-
-        db.session.commit()
-        flash('Expense updated.', 'success')
-        return redirect(url_for('expense.index'))
-
-    return render_template('expense/edit.html',
-                           expense=expense,
-                           categories=EXPENSE_CATEGORIES,
-                           budget_map=budget_map,
-                           spent_map=spent_map)
+    return render_template('expense/edit.html', expense=expense, categories=EXPENSE_CATEGORIES)
 
 
 @expense_bp.route('/expenses/delete/<int:id>', methods=['POST'])
 @login_required
 def delete(id):
     expense = Expense.query.filter_by(id=id, user_id=current_user.id).first_or_404()
+    remember_deleted('expense', expense)    # base.html then shows an "Undo" bar
     db.session.delete(expense)
     db.session.commit()
-    flash('Expense deleted.', 'success')
     return redirect(url_for('expense.index'))

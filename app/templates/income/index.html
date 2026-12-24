@@ -39,7 +39,8 @@
         <td>
           <a href="{{ url_for('income.edit', id=i.id) }}" class="btn-sm">Edit</a>
           <form method="POST" action="{{ url_for('income.delete', id=i.id) }}" style="display:inline;">
-            <button type="submit" class="btn-sm danger" onclick="return confirm('Delete this income?')">Delete</button>
+            <!-- No question asked: the next page offers "Undo" -->
+            <button type="submit" class="btn-sm danger">Delete</button>
           </form>
         </td>
       </tr>

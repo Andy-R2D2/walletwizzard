@@ -1,0 +1,124 @@
+{% extends "base.html" %}
+{% block title %}Pay & bills — WalletWizzard{% endblock %}
+{% block content %}
+<div class="page-wrap">
+  <div class="page-header"><h1>Pay &amp; bills</h1></div>
+
+  <p style="color:#8FA3B0;font-size:13px;margin-bottom:1.25rem;line-height:1.65;">
+    Add your pay, rent and other regular bills once. WalletWizzard adds them by itself on the right day.
+    You get a reminder each time, so you can correct the amount if it was different.
+    Keep Netflix, Spotify and similar services on the Subscriptions page, so they are not counted twice.
+  </p>
+
+  {% with messages = get_flashed_messages(with_categories=true) %}
+    {% for category, message in messages %}
+      <div class="flash flash-{{ category }}">{{ message }}</div>
+    {% endfor %}
+  {% endwith %}
+
+  {% if items %}
+  <table class="data-table" style="margin-bottom:1.5rem;">
+    <thead>
+      <tr><th>Next date</th><th>Name</th><th>Amount</th><th>How often</th><th>Actions</th></tr>
+    </thead>
+    <tbody>
+      {% for item in items %}
+      <tr {% if not item.active %}style="opacity:.55;"{% endif %}>
+        <td>{{ item.next_date.strftime('%b %d, %Y') if item.active else 'Paused' }}</td>
+        <td>{{ item.name }}{% if item.category %} <span style="color:#8FA3B0;">({{ item.category }})</span>{% endif %}</td>
+        <td class="{% if item.kind == 'income' %}green{% else %}red{% endif %}">
+          {{ '+' if item.kind == 'income' else '−' }}{{ item.amount|money }}
+        </td>
+        <td>{{ frequencies[item.frequency] }}</td>
+        <td>
+          <a href="{{ url_for('recurring.index', edit=item.id) }}#itemForm" class="btn-sm">Edit</a>
+          <form method="POST" action="{{ url_for('recurring.toggle', id=item.id) }}" style="display:inline;">
+            <button type="submit" class="btn-sm">{{ 'Pause' if item.active else 'Resume' }}</button>
+          </form>
+          <form method="POST" action="{{ url_for('recurring.delete', id=item.id) }}" style="display:inline;">
+            <button type="submit" class="btn-sm danger" onclick="return confirm('Delete this item?')">Delete</button>
+          </form>
+        </td>
+      </tr>
+      {% endfor %}
+    </tbody>
+  </table>
+  {% endif %}
+
+  <!-- One form for "add" and "edit". Values come from: what was typed, then the item being edited. -->
+  {% set kind      = form.kind      or (editing.kind if editing else 'income') %}
+  {% set frequency = form.frequency or (editing.frequency if editing else 'biweekly') %}
+  {% set category  = form.category  or (editing.category if editing else '') %}
+  <form method="POST" class="form-card" id="itemForm" style="max-width:480px;">
+    <h2 style="font-size:16px;color:#fff;margin-bottom:1rem;">{{ 'Edit ' ~ editing.name if editing else 'Add pay or a bill' }}</h2>
+    <div class="field">
+      <label for="kind">Type</label>
+      <select name="kind" id="kind">
+        <option value="income" {% if kind == 'income' %}selected{% endif %}>Pay (money in)</option>
+        <option value="bill"   {% if kind == 'bill' %}selected{% endif %}>Bill (money out)</option>
+      </select>
+    </div>
+    <div class="field">
+      <label for="name">Name</label>
+      <input type="text" id="name" name="name" maxlength="100" placeholder="Payroll, Rent, Phone…" required
+             value="{{ form.name or (editing.name if editing else '') }}"/>
+    </div>
+    <div class="field">
+      <label for="amount">Amount ($)</label>
+      <input type="number" id="amount" name="amount" step="0.01" min="0.01" placeholder="600.00" required
+             value="{{ form.amount or ('%.2f'|format(editing.amount) if editing else '') }}"/>
+    </div>
+    <!-- Only shown for bills -->
+    <div class="field" id="categoryField">
+      <label for="category">Category</label>
+      <select name="category" id="category">
+        {% for name, icon in categories %}
+          <option value="{{ name }}" {% if name == category %}selected{% endif %}>{{ icon }} {{ name }}</option>
+        {% endfor %}
+      </select>
+    </div>
+    <div class="field">
+      <label for="frequency">How often</label>
+      <select name="frequency" id="frequency">
+        {% for value, text in frequencies.items() %}
+          <option value="{{ value }}" {% if value == frequency %}selected{% endif %}>{{ text }}</option>
+        {% endfor %}
+      </select>
+    </div>
+    <div class="field">
+      <label for="next_date">Next date <span class="hint">the next time you get paid, or pay this bill</span></label>
+      <input type="date" id="next_date" name="next_date" min="{{ today }}" required
+             value="{{ form.next_date or (editing.next_date if editing else '') }}"/>
+    </div>
+    <div style="display:flex;gap:10px;">
+      <button type="submit" class="btn-auth" style="flex:1;">Save</button>
+      {% if editing %}<a href="{{ url_for('recurring.index') }}" class="btn-cancel">Cancel</a>{% endif %}
+    </div>
+  </form>
+
+  <div style="margin-top:1.5rem;"><a href="{{ url_for('main.dashboard') }}" class="muted-link">← Back to dashboard</a></div>
+</div>
+{% endblock %}
+
+{% block scripts %}
+<script>
+const kind      = document.getElementById('kind');
+const frequency = document.getElementById('frequency');
+
+// Pay has no category, so hide that menu unless "Bill" is selected
+function showCategory() {
+  document.getElementById('categoryField').style.display = kind.value === 'bill' ? 'block' : 'none';
+}
+
+// Remember if the user chose a frequency, so we never replace their choice
+let chosen = false;
+frequency.addEventListener('change', () => { chosen = true; });
+
+kind.addEventListener('change', () => {
+  showCategory();
+  // Usual choice: rent and bills once a month, pay every two weeks
+  if (!chosen) frequency.value = kind.value === 'bill' ? 'monthly' : 'biweekly';
+});
+showCategory();
+</script>
+{% endblock %}

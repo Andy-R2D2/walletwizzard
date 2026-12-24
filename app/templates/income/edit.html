@@ -10,6 +10,14 @@
     {% endfor %}
   {% endwith %}
 
+  <!-- Entry added by the app: explain what this change does -->
+  {% if income.reminder %}
+  <p style="color:#8FA3B0;font-size:13px;margin-bottom:1.25rem;line-height:1.65;">
+    This only changes this one. To change all the next ones too, use
+    <a href="{{ url_for('recurring.index') }}">Pay &amp; bills</a>.
+  </p>
+  {% endif %}
+
   <form method="POST" class="form-card">
     <div class="field">
       <label>Source</label>

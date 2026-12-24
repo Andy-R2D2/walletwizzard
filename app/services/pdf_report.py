@@ -1,5 +1,5 @@
+from html import escape
 import io
-from datetime import datetime
 from reportlab.lib.pagesizes import A4
 from reportlab.lib import colors
 from reportlab.lib.styles import getSampleStyleSheet, ParagraphStyle
@@ -10,7 +10,8 @@ from reportlab.platypus import (
 )
 from reportlab.lib.enums import TA_LEFT, TA_CENTER, TA_RIGHT
 
-from app.services.rules        import get_monthly_summary, get_savings_forecast
+from app.services.forms        import money, now as ontario_now
+from app.services.money        import get_monthly_summary, get_savings_forecast
 from app.services.health_score import compute_health_score
 
 
@@ -142,14 +143,14 @@ def generate_pdf(user, ai_summary=None):
         leftMargin=2*cm,
         topMargin=2*cm,
         bottomMargin=2*cm,
-        title=f'WalletWizzard Report — {datetime.now().strftime("%B %Y")}',
+        title=f'WalletWizzard Report — {ontario_now().strftime("%B %Y")}',
     )
 
     summary  = get_monthly_summary(user.id)
-    health   = compute_health_score(user.id)
+    health   = compute_health_score(user.id, summary)
     forecast = get_savings_forecast(user.id, months=12)
     styles   = build_styles()
-    now      = datetime.now()
+    now      = ontario_now()
     story    = []
 
     # ── Cover ─────────────────────────────────────────────
@@ -173,7 +174,11 @@ def generate_pdf(user, ai_summary=None):
         ['Monthly Income',    f"${summary['total_income']:.2f}"],
         ['Total Expenses',    f"${summary['total_expense']:.2f}"],
         ['Total Budgeted',    f"${summary['total_planned']:.2f}"],
-        ['Net Savings',       f"${summary['savings']:.2f}"],
+        # Same numbers as the dashboard and the Goals page
+        ['Left After Subscriptions', money(summary['savings'])],
+        ['Brought Forward',   money(summary['brought_forward'])],
+        ['Sent to Goals',     money(summary['sent_to_goals'])],
+        ['Still Available',   money(summary['available'])],
         ['Savings Rate',      f"{summary['savings_rate']}%"],
         ['Subscription Cost', f"${summary['sub_cost']:.2f}/mo ({summary['sub_count']} active)"],
     ]
@@ -228,15 +233,16 @@ def generate_pdf(user, ai_summary=None):
     # ── 4. Savings goals ──────────────────────────────────
     story.append(Paragraph('4. Savings Goals', styles['section']))
 
-    if summary['goals']:
-        goals_data = [['Goal', 'Target', 'Saved', 'Progress', 'ETA']]
-        for g in summary['goals']:
+    if summary['goal_plans']:
+        goals_data = [['Goal', 'Target', 'Saved', 'Progress', 'Target Date']]
+        for plan in summary['goal_plans']:
+            g = plan['goal']
             goals_data.append([
                 g.name,
                 f'${g.target_amount:.2f}',
                 f'${g.saved_amount:.2f}',
                 f'{g.progress_pct}%',
-                f'{g.estimated_months} mo' if g.estimated_months else '—'
+                g.deadline.strftime('%b %d, %Y') if g.deadline else '—'
             ])
         goals_table = Table(goals_data, colWidths=[4*cm, 3*cm, 3*cm, 2.5*cm, 3.5*cm])
         goals_table.setStyle(_table_style())
@@ -247,8 +253,8 @@ def generate_pdf(user, ai_summary=None):
     # ── 5. 12-month forecast ──────────────────────────────
     story.append(Paragraph('5. 12-Month Savings Forecast', styles['section']))
     story.append(Paragraph(
-        f"Monthly savings: ${forecast[0]['monthly']:.2f}/mo — "
-        f"Projected total in 12 months: ${forecast[-1]['cumulative']:.2f}",
+        f"Based on {forecast[0]['basis']}: {money(forecast[0]['monthly'])} a month. "
+        f"Projected total in 12 months: {money(forecast[-1]['cumulative'])}",
         styles['body']
     ))
     story.append(Spacer(1, 0.3*cm))
@@ -257,8 +263,8 @@ def generate_pdf(user, ai_summary=None):
     for f in forecast:
         forecast_data.append([
             f['month'],
-            f"${f['monthly']:.2f}",
-            f"${f['cumulative']:.2f}"
+            money(f['monthly']),
+            money(f['cumulative'])
         ])
     forecast_table = Table(forecast_data, colWidths=[5*cm, 5*cm, 6*cm])
     forecast_table.setStyle(_table_style())
@@ -273,7 +279,8 @@ def generate_pdf(user, ai_summary=None):
         for line in clean.split('\n'):
             line = line.strip()
             if line:
-                story.append(Paragraph(line, styles['body']))
+                # escape() keeps symbols like < and & from breaking the PDF
+                story.append(Paragraph(escape(line), styles['body']))
                 story.append(Spacer(1, 0.1*cm))
 
     # ── Footer ────────────────────────────────────────────

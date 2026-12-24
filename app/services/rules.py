@@ -1,367 +1,131 @@
-import math
+# app/services/rules.py
+# Alerts shown on the dashboard.
+# All totals come from money.py, so alerts always match the other pages.
+
+from sqlalchemy import extract, func
+
+from app import db
 from app.models.expense import Expense
-from app.models.income import Income
-from app.models.subscription import Subscription
-from app.models.goal import Goal
-from sqlalchemy import extract
-from datetime import datetime
+from app.services.forms import money, today
+from app.services.money import get_month_totals, get_monthly_summary, previous_month
 
 
-def get_current_month_data(user_id):
-    """Get all expenses and income for the current month."""
-    now = datetime.now()
-    month, year = now.month, now.year
-
-    expenses = Expense.query.filter(
-        Expense.user_id == user_id,
-        extract('month', Expense.date) == month,
-        extract('year',  Expense.date) == year
-    ).all()
-
-    incomes = Income.query.filter(
-        Income.user_id == user_id,
-        extract('month', Income.date) == month,
-        extract('year',  Income.date) == year
-    ).all()
-
-    return expenses, incomes
-
-
-def check_overspending(user_id):
-    """
-    Rule: compare Budget.planned vs sum of Expense.amount_actual
-    per category for the current month.
-    """
-    from app.models.budget import Budget
-    now = datetime.now()
-
-    budgets = Budget.query.filter_by(
-        user_id=user_id,
-        month=now.month,
-        year=now.year
-    ).all()
-
-    if not budgets:
+def check_missing_income(summary):
+    """Warn users who added expenses or subscriptions, but no income this month."""
+    if summary['total_income'] > 0:
         return []
+    if summary['available'] >= 0 and summary['brought_forward'] > 0:
+        return []    # living on the money they already had
+    if summary['total_expense'] == 0 and summary['sub_cost'] == 0:
+        return []    # nothing entered yet: a new user, not a problem
 
-    expenses, _ = get_current_month_data(user_id)
+    return [{
+        'type':    'missing_income',
+        'message': f"You have {money(summary['total_expense'] + summary['sub_due'])} of spending this month "
+                   'but no income yet. Add your income to see your real savings.'
+    }]
 
-    # Sum actuals by category
-    actual_by_cat = {}
-    for e in expenses:
-        actual_by_cat[e.category] = round(
-            actual_by_cat.get(e.category, 0) + e.amount_actual, 2
-        )
 
+def check_sent_too_much(summary):
+    """Warn when goals received more money than the user really has left."""
+    if summary['sent_to_goals'] == 0 or summary['available'] >= 0:
+        return []
+    return [{
+        'type':    'sent_too_much',
+        'message': f"You sent {money(-summary['available'])} more to your goals than you have left this month. "
+                   'Undo a transfer on the Goals page to fix it.'
+    }]
+
+
+def check_bills(summary):
+    """Warn when the bills due before the next payday cost more than what is left."""
+    if summary['bills_total'] == 0 or summary['free'] >= 0:
+        return []
+    return [{
+        'type':    'bills',
+        'message': f"You need {money(-summary['free'])} more to cover your bills before "
+                   f"{summary['until'].strftime('%b %d')}."
+    }]
+
+
+def check_overspending(summary):
+    """Compare the budget of each category with what was really spent."""
     alerts = []
-    for b in budgets:
-        actual = actual_by_cat.get(b.category, 0)
-        if actual > b.planned:
-            overspend = round(actual - b.planned, 2)
-            pct       = round((overspend / b.planned) * 100, 1)
+    for category, planned in summary['budget_by_category'].items():
+        actual = summary['by_category'].get(category, 0)
+        if actual > planned:
+            overspend = round(actual - planned, 2)
             alerts.append({
                 'type':      'overspend',
-                'category':  b.category,
+                'category':  category,
                 'actual':    actual,
-                'planned':   b.planned,
+                'planned':   planned,
                 'overspend': overspend,
-                'pct':       pct,
-                'message':   f'Your {b.category} spending is ${overspend} over budget this month (+{pct}%).'
+                'message':   f'Your {category} spending is {money(overspend)} over budget this month.'
             })
-
     return alerts
 
-def check_subscription_load(user_id):
-    """
-    Rule: if user has 5+ active subscriptions AND monthly income
-    is less than 3x the subscription total → alert.
-    """
+
+def check_subscription_load(summary):
+    """Warn when there are many subscriptions, or when they use over 20% of income."""
     alerts = []
-    subs = Subscription.query.filter_by(user_id=user_id, active=True).all()
-    count = len(subs)
-
-    if count == 0:
-        return alerts
-
-    monthly_sub_cost = sum(
-        s.amount if s.billing == 'monthly' else s.amount / 12
-        for s in subs
-    )
-
-    _, incomes = get_current_month_data(user_id)
-    monthly_income = sum(i.amount for i in incomes)
+    count  = summary['sub_count']
+    cost   = summary['sub_cost']
+    income = summary['total_income']
 
     if count >= 5:
         alerts.append({
             'type':    'subscription_count',
-            'count':   count,
-            'cost':    round(monthly_sub_cost, 2),
-            'message': f'You have {count} active subscriptions costing ${monthly_sub_cost:.2f}/month. Consider reviewing them.'
+            'message': f'You have {count} active subscriptions costing {money(cost)} a month. Consider reviewing them.'
         })
 
-    if monthly_income > 0 and monthly_sub_cost > (monthly_income * 0.2):
-        pct = round((monthly_sub_cost / monthly_income) * 100, 1)
+    if income > 0 and cost > income * 0.2:
+        pct = round(cost / income * 100, 1)
         alerts.append({
             'type':    'subscription_ratio',
-            'cost':    round(monthly_sub_cost, 2),
-            'income':  round(monthly_income, 2),
-            'pct':     pct,
-            'message': f'Subscriptions eat {pct}% of your monthly income (${monthly_sub_cost:.2f} / ${monthly_income:.2f}).'
+            'message': f'Subscriptions use {pct}% of your monthly income ({money(cost)} of {money(income)}).'
         })
-
     return alerts
 
 
-def check_savings_rate(user_id):
-    """
-    Rule: savings rate = (income - expenses) / income.
-    Alert if below 10%.
-    """
-    alerts = []
-    expenses, incomes = get_current_month_data(user_id)
+def check_savings_rate(summary):
+    """Warn when less than 10% of the income is left."""
+    if summary['total_income'] == 0 or summary['savings_rate'] >= 10:
+        return []
 
-    total_income  = sum(i.amount for i in incomes)
-    total_expense = sum(e.amount_actual for e in expenses)
-
-    if total_income == 0:
-        return alerts
-
-    savings      = total_income - total_expense
-    savings_rate = round((savings / total_income) * 100, 1)
-
-    if savings_rate < 10:
-        alerts.append({
-            'type':         'low_savings',
-            'savings_rate': savings_rate,
-            'savings':      round(savings, 2),
-            'income':       round(total_income, 2),
-            'message':      f'Your savings rate is {savings_rate}% this month. Try to reach at least 10%.'
-        })
-
-    return alerts
+    if summary['savings'] < 0:
+        message = f"You spent {money(-summary['savings'])} more than you earned this month."
+    else:
+        message = f"Your savings rate is {summary['savings_rate']}% this month. Try to reach at least 10%."
+    return [{'type': 'low_savings', 'message': message}]
 
 
-def check_anomalies(user_id):
-    """
-    Rule: detect if any single expense category this month
-    is more than 240% of the same category last month.
-    """
-    from sqlalchemy import extract as ex
-    alerts = []
-    now   = datetime.now()
-    month = now.month
-    year  = now.year
+def check_anomalies(user_id, summary):
+    """Detect categories where spending is 240% (or more) above last month."""
+    alerts   = []
+    previous = get_month_totals(user_id, previous_month(today()))['by_category']
 
-    last_month = month - 1 if month > 1 else 12
-    last_year  = year if month > 1 else year - 1
-
-    current = Expense.query.filter(
-        Expense.user_id == user_id,
-        ex('month', Expense.date) == month,
-        ex('year',  Expense.date) == year
-    ).all()
-
-    last = Expense.query.filter(
-        Expense.user_id == user_id,
-        ex('month', Expense.date) == last_month,
-        ex('year',  Expense.date) == last_year
-    ).all()
-
-    # Sum by category
-    def sum_by_cat(rows):
-        d = {}
-        for e in rows:
-            d[e.category] = d.get(e.category, 0) + e.amount_actual
-        return d
-
-    current_by_cat = sum_by_cat(current)
-    last_by_cat    = sum_by_cat(last)
-
-    for cat, amount in current_by_cat.items():
-        prev = last_by_cat.get(cat, 0)
-        if prev > 0:
-            change_pct = round(((amount - prev) / prev) * 100, 1)
-            if change_pct >= 240:
-                alerts.append({
-                    'type':       'anomaly',
-                    'category':   cat,
-                    'current':    round(amount, 2),
-                    'previous':   round(prev, 2),
-                    'change_pct': change_pct,
-                    'message':    f'Unusually high {cat} spending this month (+{change_pct}% vs last month).'
-                })
-
-    return alerts
-
-
-def run_all_rules(user_id):
-    """
-    Run every rule and return a combined list of alerts.
-    Each alert has at minimum: type, message.
-    """
-    alerts = []
-    alerts += check_overspending(user_id)
-    alerts += check_subscription_load(user_id)
-    alerts += check_savings_rate(user_id)
-    alerts += check_anomalies(user_id)
-    return alerts
-
-
-def run_all_insights(user_id):
-    """
-    Runs rules + anomaly detection + goal recalculation.
-    Returns alerts and goal_insights separately.
-    """
-    alerts        = run_all_rules(user_id)
-    alerts       += detect_anomalies(user_id)
-    goal_insights = recalculate_all_goals(user_id)
-    return alerts, goal_insights
-
-
-def get_monthly_summary(user_id):
-    """
-    Returns a clean summary dict used by the dashboard and AI engine.
-    """
-    from app.models.budget import Budget
-
-    expenses, incomes = get_current_month_data(user_id)
-    now = datetime.now()
-
-    total_income  = round(sum(i.amount for i in incomes), 2)
-    total_expense = round(sum(e.amount_actual for e in expenses), 2)
-    savings       = round(total_income - total_expense, 2)
-    savings_rate  = round((savings / total_income * 100), 1) if total_income > 0 else 0.0
-
-    subs = Subscription.query.filter_by(user_id=user_id, active=True).all()
-    sub_cost = round(sum(
-        s.amount if s.billing == 'monthly' else s.amount / 12
-        for s in subs
-    ), 2)
-
-    goals = Goal.query.filter_by(user_id=user_id, achieved=False).all()
-
-    # Spending by category
-    by_category = {}
-    for e in expenses:
-        by_category[e.category] = round(
-            by_category.get(e.category, 0) + e.amount_actual, 2
-        )
-
-    # Budget by category
-    budgets = Budget.query.filter_by(
-        user_id=user_id,
-        month=now.month,
-        year=now.year
-    ).all()
-    budget_by_category = {b.category: b.planned for b in budgets}
-    total_planned = round(sum(budget_by_category.values()), 2)
-
-    return {
-        'total_income':        total_income,
-        'total_expense':       total_expense,
-        'total_planned':       total_planned,
-        'savings':             savings,
-        'savings_rate':        savings_rate,
-        'sub_cost':            sub_cost,
-        'sub_count':           len(subs),
-        'goals':               goals,
-        'by_category':         by_category,
-        'budget_by_category':  budget_by_category,
-        'expense_count':       len(expenses),
-        'income_count':        len(incomes),
-    }
-def recalculate_all_goals(user_id):
-    """
-    Phase 7 — Goal delay calculator with allocation awareness.
-    Uses allocation_pct to determine monthly savings per goal.
-    """
-    from app import db
-
-    summary         = get_monthly_summary(user_id)
-    monthly_savings = max(0.0, summary['savings'] - summary['sub_cost'])
-    goals           = Goal.query.filter_by(user_id=user_id, achieved=False).all()
-    insights        = []
-
-    for goal in goals:
-        # If allocation set, use that portion; otherwise use equal split
-        if goal.allocation_pct > 0:
-            goal_savings = round(monthly_savings * (goal.allocation_pct / 100), 2)
-        elif len(goals) > 0:
-            goal_savings = round(monthly_savings / len(goals), 2)
-        else:
-            goal_savings = 0.0
-
-        goal.recalculate_eta(goal_savings)
-        db.session.commit()
-
-        original = goal.target_months
-        new_est  = goal.estimated_months
-
-        if new_est is None:
-            insights.append({
-                'goal':    goal.name,
-                'status':  'no_savings',
-                'message': f'"{goal.name}" is at risk — you are not saving enough to reach it.'
+    for category, amount in summary['by_category'].items():
+        before = previous.get(category, 0)
+        if before > 0 and (amount - before) / before * 100 >= 240:
+            alerts.append({
+                'type':     'anomaly',
+                'category': category,
+                'message':  f'Your {category} spending is much higher than last month: '
+                            f'{money(amount)} instead of {money(before)}.'
             })
-        elif new_est > original:
-            delay = new_est - original
-            insights.append({
-                'goal':    goal.name,
-                'status':  'delayed',
-                'delay':   delay,
-                'new_est': new_est,
-                'message': f'"{goal.name}" is delayed by {delay} month(s). New estimate: {new_est} months.'
-            })
-        else:
-            insights.append({
-                'goal':    goal.name,
-                'status':  'on_track',
-                'new_est': new_est,
-                'message': f'"{goal.name}" is on track — estimated completion in {new_est} months. ✦'
-            })
-
-    return insights
-def get_savings_forecast(user_id, months=12):
-    """
-    Phase 11 — Savings forecast.
-    Projects savings month by month for the next `months` months
-    based on current income, expenses and subscription cost.
-    Returns a list of dicts with month label and projected cumulative savings.
-    """
-    summary         = get_monthly_summary(user_id)
-    monthly_savings = max(0.0, summary['savings'] - summary['sub_cost'])
-
-    forecast = []
-    cumulative = 0.0
-    now = datetime.now()
-
-    for i in range(1, months + 1):
-        cumulative = round(cumulative + monthly_savings, 2)
-        month_num  = (now.month + i - 1) % 12 + 1
-        year       = now.year + ((now.month + i - 1) // 12)
-        label      = datetime(year, month_num, 1).strftime('%b %Y')
-        forecast.append({
-            'month':      label,
-            'cumulative': cumulative,
-            'monthly':    round(monthly_savings, 2)
-        })
-
-    return forecast
+    return alerts
 
 
 def detect_anomalies(user_id):
     """
-    Phase 11 — Anomaly detection.
+    Anomaly detection.
     Flags any expense category where spending this month
     is more than 2 standard deviations above the historical average
     across all previous months on record.
-    Falls back to the 240% rule if not enough history.
+    check_anomalies() covers users who do not have enough history yet.
     """
-    from app.models.expense import Expense
-    from sqlalchemy import extract, func
-    from app import db
-
-    now        = datetime.now()
+    now        = today()
     anomalies  = []
 
     # Get all distinct categories the user has expenses in
@@ -382,7 +146,7 @@ def detect_anomalies(user_id):
         ).group_by('yr', 'mo').all()
 
         if len(monthly_totals) < 2:
-            # Not enough history — use 240% rule from Phase 6
+            # Not enough history
             continue
 
         # Current month total
@@ -418,7 +182,50 @@ def detect_anomalies(user_id):
                 'historical_avg': round(mean, 2),
                 'z_score':       round(z_score, 2),
                 'pct_above':     pct_above,
-                'message':       f'Unusual {category} spending detected — ${current_total:.2f} this month vs avg ${mean:.2f} ({pct_above}% above your norm, z={z_score:.1f}).'
+                'message':       f'Your {category} spending is higher than usual: {money(current_total)} this month, '
+                                 f'compared with {money(mean)} in a normal month.'
             })
 
     return anomalies
+
+
+def get_goal_insights(summary):
+    """One message per active goal, based on the plans made in money.py."""
+    insights = []
+    for plan in summary['goal_plans']:
+        name = plan['goal'].name
+
+        if plan['status'] == 'on_track':
+            message = f'"{name}" is on schedule.'
+            if plan['suggested'] > 0:
+                message += f" Send it {money(plan['suggested'])} this month to keep it that way."
+        elif plan['status'] == 'overdue':
+            message = f'"{name}" has passed its target date with {money(plan["goal"].remaining)} to go. Choose a new date.'
+        elif plan['status'] == 'waiting':
+            message = f'Add this month\'s income or your balance to see if "{name}" is on schedule.'
+        else:
+            message = f'"{name}" needs {money(plan["short"])} more this month.'
+            if plan['months']:
+                message += f" At this pace, it needs {plan['months']} months."
+
+        insights.append({'goal': name, 'status': plan['status'], 'message': message})
+    return insights
+
+
+def run_all_insights(user_id, summary=None):
+    """Run every rule. Returns the alerts and the goal messages separately."""
+    summary = summary or get_monthly_summary(user_id)
+
+    alerts  = check_missing_income(summary)
+    alerts += check_sent_too_much(summary)
+    alerts += check_bills(summary)
+    alerts += check_overspending(summary)
+    alerts += check_subscription_load(summary)
+    alerts += check_savings_rate(summary)
+
+    # Both checks look for unusual spending: keep only one alert per category
+    unusual = detect_anomalies(user_id)
+    flagged = {alert['category'] for alert in unusual}
+    unusual += [alert for alert in check_anomalies(user_id, summary) if alert['category'] not in flagged]
+
+    return alerts + unusual, get_goal_insights(summary)

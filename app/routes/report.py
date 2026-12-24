@@ -1,6 +1,6 @@
 from flask import Blueprint, render_template, send_file, flash, redirect, url_for
 from flask_login import login_required, current_user
-from datetime import datetime
+from app.services.forms import now as ontario_now
 
 report_bp = Blueprint('report', __name__)
 
@@ -8,7 +8,7 @@ report_bp = Blueprint('report', __name__)
 @report_bp.route('/report')
 @login_required
 def index():
-    return render_template('report/index.html', now=datetime.now())
+    return render_template('report/index.html', now=ontario_now())
 
 
 @report_bp.route('/report/download')
@@ -26,7 +26,7 @@ def download():
 
     try:
         buffer   = generate_pdf(current_user, ai_summary=ai_summary)
-        filename = f'walletwizzard_{datetime.now().strftime("%Y_%m")}.pdf'
+        filename = f'walletwizzard_{ontario_now().strftime("%Y_%m")}.pdf'
         return send_file(
             buffer,
             as_attachment=True,

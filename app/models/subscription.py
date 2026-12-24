@@ -9,7 +9,7 @@ class Subscription(db.Model):
     user_id     = db.Column(db.Integer, db.ForeignKey('users.id'), nullable=False)
 
     name        = db.Column(db.String(100), nullable=False)   # e.g. "Netflix", "Spotify"
-    amount      = db.Column(db.Float,       nullable=False)   # monthly cost
+    amount      = db.Column(db.Numeric(12, 2, asdecimal=False), nullable=False)   # monthly cost
     billing     = db.Column(db.String(20),  default='monthly') # monthly / yearly
     active      = db.Column(db.Boolean,     default=True)
     created_at  = db.Column(db.DateTime,    default=lambda: datetime.now(timezone.utc))

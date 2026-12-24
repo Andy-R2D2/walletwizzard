@@ -14,6 +14,58 @@
     <p>Here's your financial snapshot for {{ now.strftime('%B %Y') }}</p>
   </div>
 
+  <!-- Messages, such as "Welcome back" -->
+  {% with messages = get_flashed_messages(with_categories=true) %}
+    {% for category, message in messages %}
+      <div class="flash flash-{{ category }}">{{ message }}</div>
+    {% endfor %}
+  {% endwith %}
+
+  <!-- Safe to spend: the main number of the app -->
+  <div class="card" style="margin-bottom:1.5rem;">
+    <div class="card-head">
+      <div class="card-title">Safe to spend today</div>
+      <div class="card-tag">
+        {{ summary.days_left }} day{{ '' if summary.days_left == 1 else 's' }}
+        until {{ 'payday' if summary.payday else 'next month' }}
+      </div>
+    </div>
+    {% if summary.has_money %}
+      <div style="font-size:38px;font-weight:600;color:{% if summary.safe_daily > 0 %}#63D9B4{% else %}#FCA5A5{% endif %};">
+        {{ summary.safe_daily|money }}
+      </div>
+      {% if summary.safe_daily == 0 and summary.daily_without_goals > 0 %}
+        <!-- The goals use all the money: explain it instead of only showing $0 -->
+        <p style="font-size:13px;color:#C5D3DB;margin:.4rem 0;line-height:1.6;">
+          Your goals would use everything you have left. Without them, you could spend
+          <strong style="color:#63D9B4;">{{ summary.daily_without_goals|money }}</strong> a day.
+          To keep money for daily life, choose later dates or smaller targets on the
+          <a href="{{ url_for('goal.index') }}">Goals page</a>.
+        </p>
+      {% endif %}
+      <details style="font-size:12px;color:#8FA3B0;margin-top:.4rem;line-height:1.7;">
+        <summary style="cursor:pointer;">How is this calculated?</summary>
+        {{ summary.available|money }} available
+        − {{ summary.bills_total|money }} of bills before {{ summary.until.strftime('%b %d') }}
+        − {{ summary.for_goals|money }} for your goals
+        = {{ summary.safe_total|money }}, shared over {{ summary.days_left }} day(s).
+        {% for due, name, amount in summary.upcoming_bills %}
+          <br/>{{ due.strftime('%b %d') }}: {{ name }}, {{ amount|money }}
+        {% endfor %}
+      </details>
+    {% else %}
+      <p style="font-size:14px;color:#C5D3DB;">
+        <a href="{{ url_for('main.balance') }}">Enter your balance</a> or
+        <a href="{{ url_for('income.add') }}">add this month's income</a> to see this number.
+      </p>
+    {% endif %}
+    {% if not summary.payday %}
+      <p style="font-size:12px;color:#8FA3B0;margin-top:.5rem;">
+        <a href="{{ url_for('recurring.index') }}">Add your pay and bills</a> to make this number more accurate.
+      </p>
+    {% endif %}
+  </div>
+
   <!-- metric cards -->
   <div class="metric-row">
     <div class="metric-card">
@@ -29,11 +81,10 @@
       <div class="mc-sub">Planned: ${{ "%.2f"|format(summary.total_planned) }}</div>
     </div>
     <div class="metric-card">
-      <div class="mc-label">Saved this month</div>
-      <div class="mc-val {% if summary.savings < 0 %}red{% else %}green{% endif %}">
-        ${{ "%.2f"|format(summary.savings) }}
-      </div>
-      <div class="mc-sub">Rate: {{ summary.savings_rate }}%</div>
+      <!-- Same calculation as the Goals page -->
+      <div class="mc-label">Available now</div>
+      <div class="mc-val {% if summary.available < 0 %}red{% else %}green{% endif %}">{{ summary.available|money }}</div>
+      <div class="mc-sub">Includes {{ summary.brought_forward|money }} from before · <a href="{{ url_for('main.balance') }}">Fix my balance</a></div>
     </div>
     <div class="metric-card">
       <div class="mc-label">Subscriptions</div>
@@ -64,7 +115,7 @@
       {% endif %}
     </div>
 
-    <!-- health score — Phase 10 ML model -->
+    <!-- health score (weighted formula) -->
     <div class="card">
       <div class="card-head">
         <div class="card-title">Financial health score</div>
@@ -116,7 +167,7 @@
       {% if alerts %}
         {% for alert in alerts %}
         <div class="alert-card">
-          <div class="alert-title">⚠ Spending alert</div>
+          <div class="alert-title">⚠ Alert</div>
           <div class="alert-body">{{ alert.message }}</div>
         </div>
         {% endfor %}
@@ -124,14 +175,20 @@
 
       {% if goal_insights %}
         {% for insight in goal_insights %}
-        <div class="{% if insight.status == 'on_track' %}insight-card-ok{% else %}alert-card{% endif %}">
-          <div class="alert-title">{% if insight.status == 'on_track' %}✦ Goal on track{% else %}⚠ Goal delayed{% endif %}</div>
+        <div class="{% if insight.status in ('on_track', 'waiting') %}insight-card-ok{% else %}alert-card{% endif %}">
+          <div class="alert-title">{% if insight.status == 'on_track' %}Goal on schedule{% elif insight.status == 'waiting' %}Goal{% else %}⚠ Goal needs attention{% endif %}</div>
           <div class="alert-body">{{ insight.message }}</div>
         </div>
         {% endfor %}
       {% endif %}
 
-      {% if not alerts and not goal_insights %}
+      {% if not alerts and not goal_insights and summary.total_income == 0 %}
+        <!-- New user, or nothing entered this month -->
+        <div class="insight-card-ok">
+          <div class="alert-title">Let's start</div>
+          <div class="alert-body"><a href="{{ url_for('income.add') }}">Add this month's income</a> to see your savings.</div>
+        </div>
+      {% elif not alerts and not goal_insights %}
         <div class="insight-card-ok">
           <div class="alert-title">✦ All good</div>
           <div class="alert-body">No alerts this month. Keep it up!</div>
@@ -152,7 +209,7 @@
           <div class="goal-top-row">
             <span class="goal-name">{{ g.name }}</span>
             <span class="goal-eta">
-              {% if g.estimated_months %}{{ g.estimated_months }} mo{% else %}—{% endif %}
+              {{ g.deadline.strftime('%b %Y') if g.deadline else '—' }}
             </span>
           </div>
           <div class="goal-track"><div class="goal-fill" style="width:{{ g.progress_pct }}%;"></div></div>
@@ -186,10 +243,10 @@
       <canvas id="forecastChart"></canvas>
     </div>
     <div style="margin-top:.75rem;font-size:12px;color:#8FA3B0;">
-      Based on current monthly savings of
-      <strong style="color:#63D9B4;">${{ "%.2f"|format(forecast[0].monthly) }}</strong>/mo.
+      Based on {{ forecast[0].basis }}:
+      <strong style="color:#63D9B4;">{{ forecast[0].monthly|money }}</strong> a month.
       Projected total in 12 months:
-      <strong style="color:#63D9B4;">${{ "%.2f"|format(forecast[-1].cumulative) }}</strong>.
+      <strong style="color:#63D9B4;">{{ forecast[-1].cumulative|money }}</strong>.
     </div>
   </div>
   {% endif %}

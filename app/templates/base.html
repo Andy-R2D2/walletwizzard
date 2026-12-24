@@ -19,10 +19,10 @@
     <div class="tb-nav">
       <a href="{{ url_for('main.dashboard') }}"      class="{% if request.endpoint == 'main.dashboard' %}active{% endif %}">Dashboard</a>
       <a href="{{ url_for('income.index') }}"        class="{% if 'income' in request.endpoint %}active{% endif %}">Income</a>
+      <a href="{{ url_for('recurring.index') }}"     class="{% if 'recurring' in request.endpoint %}active{% endif %}">Pay &amp; bills</a>
       <a href="{{ url_for('expense.index') }}"       class="{% if 'expense' in request.endpoint %}active{% endif %}">Expenses</a>
       <a href="{{ url_for('subscription.index') }}"  class="{% if 'subscription' in request.endpoint %}active{% endif %}">Subscriptions</a>
       <a href="{{ url_for('goal.index') }}"          class="{% if 'goal' in request.endpoint %}active{% endif %}">Goals</a>
-      <a href="{{ url_for('allocation.index') }}"    class="{% if 'allocation' in request.endpoint %}active{% endif %}">Allocation</a>
       <a href="{{ url_for('report.index') }}"        class="{% if 'report' in request.endpoint %}active{% endif %}">Reports</a>
       <a href="{{ url_for('ai.summary') }}"          class="{% if 'ai' in request.endpoint %}active{% endif %}" style="color:#63D9B4;">✦ Wizzard AI</a>
     </div>
@@ -35,7 +35,135 @@
 </nav>
 {% endif %}
 
+<!-- Pay and bills added automatically, shown until the user checks them -->
+{% if current_user.is_authenticated %}
+{% set reminders = pay_and_bill_reminders() %}
+{% if reminders %}
+<div style="max-width:1100px;margin:1rem auto 0;padding:0 2rem;">
+  <div class="insight-card-ok" role="status">
+    <div class="alert-title">Added automatically</div>
+    <!-- Only the 4 most recent, to keep the page short -->
+    {% for r in reminders[:4] %}
+      <!-- Tapping a line opens it, so the amount can be changed -->
+      <a href="{{ url_for('income.edit' if r.kind == 'income' else 'expense.edit', id=r.id) }}"
+         style="display:block;font-size:14px;color:#C5D3DB;padding:.45rem 0;text-decoration:none;">
+        <strong style="color:#fff;">{{ r.name }}</strong> set {{ r.period }}:
+        {{ '+' if r.kind == 'income' else '−' }}{{ r.amount|money }} on {{ r.date.strftime('%b %d') }}.
+        <span style="color:#63D9B4;">Tap to view or change it</span>
+      </a>
+    {% endfor %}
+    {% if reminders|length > 4 %}
+      <div style="font-size:12px;color:#8FA3B0;">and {{ reminders|length - 4 }} more</div>
+    {% endif %}
+    <form method="POST" action="{{ url_for('recurring.confirm') }}" style="margin-top:.5rem;">
+      <button type="submit" class="btn-sm">{{ 'The amount is right' if reminders|length == 1 else 'All amounts are right' }}</button>
+    </form>
+  </div>
+</div>
+{% endif %}
+{% endif %}
+
+{% if current_user.is_authenticated %}
+{% set deleted = undo_message() %}
+{% if deleted %}
+<!-- Shown once, right after deleting something -->
+<div style="max-width:1100px;margin:1rem auto 0;padding:0 2rem;">
+  <form method="POST" action="{{ url_for('recurring.undo_delete') }}" class="flash flash-success" role="status"
+        style="display:flex;align-items:center;justify-content:space-between;margin:0;">
+    <span>{{ deleted }}</span>
+    <button type="submit" class="btn-sm">Undo</button>
+  </form>
+</div>
+{% endif %}
+{% endif %}
+
 {% block content %}{% endblock %}
+
+{% if current_user.is_authenticated %}
+<!-- Empty space, so the round button never hides the end of a page -->
+<div style="height:70px;"></div>
+
+<!-- Quick add: a round button on every page, which opens a small window -->
+<button type="button" id="quickOpen" aria-label="Add an expense"
+        style="position:fixed;right:24px;bottom:24px;width:56px;height:56px;border-radius:50%;background:#63D9B4;color:#0F1923;border:none;font-size:30px;line-height:1;cursor:pointer;box-shadow:0 6px 18px rgba(0,0,0,.4);z-index:90;">+</button>
+
+<dialog id="quickAdd" aria-labelledby="quickTitle"
+        style="margin:auto;width:min(380px,92vw);background:#141F2B;color:#fff;border:1px solid rgba(99,217,180,.4);border-radius:14px;padding:1.5rem;">
+  <form method="POST" action="{{ url_for('expense.add') }}">
+    <h2 id="quickTitle" style="font-size:17px;margin-bottom:1rem;">Add an expense</h2>
+    <!-- Page to come back to after saving -->
+    <input type="hidden" name="back" value="{{ request.path }}"/>
+    <div class="field">
+      <label for="quickAmount">Amount ($)</label>
+      <input type="number" id="quickAmount" name="amount_actual" step="0.01" min="0.01" inputmode="decimal"
+             placeholder="12.50" required autofocus/>
+    </div>
+    <div class="field">
+      <label for="quickText">Where or what? (optional)</label>
+      <input type="text" id="quickText" name="description" maxlength="255" autocomplete="off" placeholder="Tim Hortons"/>
+    </div>
+    <div class="field">
+      <label for="quickCategory">Category</label>
+      <select id="quickCategory" name="category" required>
+        <option value="">Choose a category</option>
+        {% for name, icon in quick_categories %}
+          <option value="{{ name }}">{{ icon }} {{ name }}</option>
+        {% endfor %}
+      </select>
+    </div>
+    <div style="display:flex;gap:10px;">
+      <button type="submit" class="btn-auth" style="flex:1;">Save</button>
+      <button type="button" class="btn-cancel" id="quickClose">Cancel</button>
+    </div>
+    <p style="font-size:12px;color:#8FA3B0;margin-top:.85rem;">
+      Saved with today's date. <a href="{{ url_for('expense.add') }}">Other date or refund</a>
+    </p>
+  </form>
+</dialog>
+
+<script>
+// ── Quick add window ──
+(() => {
+  const box      = document.getElementById('quickAdd');
+  const text     = document.getElementById('quickText');
+  const category = document.getElementById('quickCategory');
+  let chosen = false;    // true once the user picks a category: we never replace it
+  let timer;
+
+  document.getElementById('quickOpen').addEventListener('click', () => box.showModal());
+  document.getElementById('quickClose').addEventListener('click', () => box.close());
+  category.addEventListener('change', () => { chosen = true; });
+
+  // Suggest a category shortly after the user stops typing
+  text.addEventListener('input', () => {
+    clearTimeout(timer);
+    timer = setTimeout(async () => {
+      if (chosen) return;
+      const typed = text.value;
+      try {
+        const answer = await fetch("{{ url_for('expense.suggest') }}?text=" + encodeURIComponent(typed));
+        const data   = await answer.json();
+        // Ignore the answer if the text or the category changed in the meantime
+        if (data.category && !chosen && typed === text.value) category.value = data.category;
+      } catch (error) { /* no suggestion: the user simply chooses */ }
+    }, 300);
+  });
+})();
+
+// ── Protection against double clicks, for every form of the site ──
+document.addEventListener('submit', event => {
+  if (event.defaultPrevented) return;    // the page handles this form itself
+  // Wait a moment: a button disabled too early would not send the form
+  setTimeout(() => {
+    event.target.querySelectorAll('button[type=submit]').forEach(button => { button.disabled = true; });
+  }, 0);
+});
+// Coming back with the browser's "Back" button: make the buttons usable again
+window.addEventListener('pageshow', event => {
+  if (event.persisted) document.querySelectorAll('button[type=submit]').forEach(button => { button.disabled = false; });
+});
+</script>
+{% endif %}
 
 {% block scripts %}{% endblock %}
 </body>

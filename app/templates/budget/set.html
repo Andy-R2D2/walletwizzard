@@ -1,14 +1,13 @@
 {% extends "base.html" %}
-{% block title %}Set Budget — WalletWizzard{% endblock %}
+{% block title %}{{ category }} budget — WalletWizzard{% endblock %}
 {% block content %}
 <div class="page-wrap" style="max-width:460px;">
   <div class="page-header">
-    <h1>Set budget — {{ category }}</h1>
+    <h1>{{ 'Change' if budget else 'Set' }} budget — {{ category }}</h1>
   </div>
 
   <p style="color:#8FA3B0;font-size:13px;margin-bottom:1.25rem;">
-    This budget will be <strong style="color:#fff;">locked for {{ now.strftime('%B %Y') }}</strong>
-    and cannot be changed until next month.
+    For {{ now.strftime('%B %Y') }}. The next months will start with the same amount.
   </p>
 
   {% with messages = get_flashed_messages(with_categories=true) %}
@@ -19,14 +18,21 @@
 
   <form method="POST" class="form-card">
     <div class="field">
-      <label>Planned amount for {{ category }} ($)</label>
-      <input type="number" name="planned" step="0.01" min="0.01"
-             placeholder="e.g. 300.00" required autofocus/>
+      <label for="planned">Planned amount for {{ category }} ($)</label>
+      <input type="number" id="planned" name="planned" step="0.01" min="0.01" placeholder="e.g. 300.00" required autofocus
+             value="{{ '%.2f'|format(budget.planned) if budget else '' }}"/>
     </div>
     <div style="display:flex;gap:10px;margin-top:.5rem;">
-      <button type="submit" class="btn-auth" style="flex:1;">Lock budget ✦</button>
+      <button type="submit" class="btn-auth" style="flex:1;">Save budget</button>
       <a href="{{ url_for('budget.index') }}" class="btn-cancel">Cancel</a>
     </div>
   </form>
+
+  {% if budget %}
+  <!-- Removing a budget does not touch the expenses -->
+  <form method="POST" action="{{ url_for('budget.remove', category=category) }}" style="margin-top:1rem;">
+    <button type="submit" class="btn-sm danger">Remove this budget</button>
+  </form>
+  {% endif %}
 </div>
 {% endblock %}

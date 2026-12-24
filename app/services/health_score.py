@@ -1,26 +1,27 @@
-import numpy as np
-from app.models.goal import Goal
+# app/services/health_score.py
+from sqlalchemy import extract
+
 from app.models.budget import Budget
-from app.models.subscription import Subscription
-from app.services.rules import get_monthly_summary
-from datetime import datetime
+from app.models.expense import Expense
+from app.services.forms import today
+from app.services.money import get_monthly_summary
 
 
-def compute_health_score(user_id):
+def compute_health_score(user_id, summary=None):
     """
-    Weighted scoring model — 6 factors, each scored 0-100.
-    Final score = weighted average, rounded to nearest int.
+    Weighted formula: 6 factors, each scored from 0 to 100.
+    Final score = weighted average, rounded to the nearest whole number.
 
-    Factors & weights (total = 100%):
+    Factors and weights (total = 100%):
       1. Savings rate          — 30%
       2. Spending vs budget    — 25%
       3. Subscription load     — 15%
-      4. Goal progress         — 15%
+      4. Goals on schedule     — 15%
       5. Budget coverage       — 10%
       6. Spending consistency  — 5%
     """
-    summary = get_monthly_summary(user_id)
-    now     = datetime.now()
+    summary = summary or get_monthly_summary(user_id)
+    now     = today()
 
     # ── 1. Savings rate (0-100) ──────────────────────────
     # 20%+ savings rate = 100, 0% = 0, negative = 0
@@ -28,16 +29,22 @@ def compute_health_score(user_id):
     savings_score = min(100.0, (savings_rate / 20.0) * 100)
 
     # ── 2. Spending vs budget (0-100) ────────────────────
-    # For each category that has a budget, check if within plan
-    budget_by_cat  = summary['budget_by_category']
-    actual_by_cat  = summary['by_category']
-    total_planned  = sum(budget_by_cat.values())
-    total_actual   = sum(actual_by_cat.get(c, 0) for c in budget_by_cat)
+    # Each category gets its own score: within budget = 100, 50% over = 50, 100% over = 0
+    budget_by_cat = summary['budget_by_category']
+    actual_by_cat = summary['by_category']
+    total_planned = sum(budget_by_cat.values())
+    total_actual  = sum(actual_by_cat.get(c, 0) for c in budget_by_cat)
 
-    if total_planned > 0:
-        ratio          = total_actual / total_planned
-        # ratio <= 1 = perfect, ratio = 1.5 = 50% over = 0
-        spending_score = max(0.0, min(100.0, (1 - max(0, ratio - 1)) * 100))
+    category_scores = [
+        max(0.0, min(100.0, (2 - actual_by_cat.get(category, 0) / planned) * 100))
+        for category, planned in budget_by_cat.items() if planned > 0
+    ]
+    over_count = sum(1 for c, planned in budget_by_cat.items() if actual_by_cat.get(c, 0) > planned)
+
+    if category_scores:
+        # Half average, half worst category: an unused budget cannot hide an overspent one
+        average        = sum(category_scores) / len(category_scores)
+        spending_score = (average + min(category_scores)) / 2
     else:
         spending_score = 50.0   # neutral if no budgets set yet
 
@@ -53,14 +60,13 @@ def compute_health_score(user_id):
     else:
         sub_score = 50.0
 
-    # ── 4. Goal progress (0-100) ──────────────────────────
-    # Average progress_pct across all active goals
-    goals = Goal.query.filter_by(user_id=user_id, achieved=False).all()
-    if goals:
-        avg_progress  = sum(g.progress_pct for g in goals) / len(goals)
-        goal_score    = min(100.0, avg_progress)
-    else:
-        goal_score    = 50.0   # neutral if no goals
+    # ── 4. Goals on schedule (0-100) ──────────────────────
+    # Share of the goals that receive enough money this month.
+    # Creating a new goal no longer lowers the score by itself.
+    plans  = summary['goal_plans']
+    judged = [plan for plan in plans if plan['status'] != 'waiting']
+    on_schedule = sum(1 for plan in judged if plan['status'] == 'on_track')
+    goal_score  = on_schedule / len(judged) * 100 if judged else 50.0   # neutral if no goals
 
     # ── 5. Budget coverage (0-100) ────────────────────────
     # How many of the 9 categories have a budget set this month?
@@ -74,9 +80,6 @@ def compute_health_score(user_id):
     # ── 6. Spending consistency (0-100) ───────────────────
     # Compare this month's expense count vs last month
     # More consistent spending = higher score
-    from app.models.expense import Expense
-    from sqlalchemy import extract
-
     last_month = now.month - 1 if now.month > 1 else 12
     last_year  = now.year if now.month > 1 else now.year - 1
 
@@ -120,7 +123,10 @@ def compute_health_score(user_id):
     final_score = round(raw_score)
 
     # ── Label ─────────────────────────────────────────────
-    if final_score >= 80:
+    if income == 0:
+        label = 'Not enough data'   # impossible to judge without an income
+        color = '#8FA3B0'
+    elif final_score >= 80:
         label = 'Excellent'
         color = '#63D9B4'
     elif final_score >= 60:
@@ -145,7 +151,7 @@ def compute_health_score(user_id):
             'name':  'Spending vs budget',
             'score': round(spending_score),
             'pct':   round(total_actual / total_planned * 100, 1) if total_planned > 0 else 0,
-            'note':  f'${total_actual:.0f} spent of ${total_planned:.0f} budgeted'
+            'note':  f'${total_actual:.0f} spent of ${total_planned:.0f} budgeted, {over_count} category(ies) over'
         },
         {
             'name':  'Subscription load',
@@ -154,10 +160,10 @@ def compute_health_score(user_id):
             'note':  f'${sub_cost:.0f}/mo in subscriptions ({round(sub_cost/income*100,1) if income > 0 else 0}% of income)'
         },
         {
-            'name':  'Goal progress',
+            'name':  'Goals on schedule',
             'score': round(goal_score),
             'pct':   round(goal_score),
-            'note':  f'{len(goals)} active goal(s), avg {goal_score:.0f}% complete'
+            'note':  f'{on_schedule} of {len(plans)} goal(s) on schedule this month'
         },
         {
             'name':  'Budget coverage',

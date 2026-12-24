@@ -17,11 +17,15 @@ class User(db.Model, UserMixin):
     password_hash    = db.Column(db.String(255), nullable=False)
     created_at       = db.Column(db.DateTime, default=lambda: datetime.now(timezone.utc))
 
-    # Starting balance — user decides at first login
-    # start_from_zero: True  → balance starts at 0
-    # start_from_zero: False → user provides current_balance
+    # Starting balance, set on the "My balance" page
+    # balance_date:    first day of the month where the balance starts (empty = never set)
+    # current_balance: money the user had on that day
+    balance_date     = db.Column(db.Date, nullable=True)
     start_from_zero  = db.Column(db.Boolean, default=True)
-    current_balance  = db.Column(db.Float,   default=0.0)
+    current_balance  = db.Column(db.Numeric(12, 2, asdecimal=False), default=0.0)
+
+    # First day of the last month where the budgets were copied (see money.py)
+    budget_month     = db.Column(db.Date, nullable=True)
 
     # Relationships
     incomes       = db.relationship('Income',       backref='user', lazy=True, cascade='all, delete-orphan')

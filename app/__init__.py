@@ -51,6 +51,7 @@ def create_app():
     from app.routes.allocation import allocation_bp
     from app.routes.ai import ai_bp
     from app.routes.report import report_bp
+    from app.routes.recurring import recurring_bp
 
     app.register_blueprint(main_bp)
     app.register_blueprint(auth_bp, url_prefix='/auth')
@@ -62,5 +63,6 @@ def create_app():
     app.register_blueprint(allocation_bp)
     app.register_blueprint(ai_bp)
     app.register_blueprint(report_bp)
+    app.register_blueprint(recurring_bp)
 
     return app
